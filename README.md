@@ -1,172 +1,80 @@
-# 🌲 Proactive Forest Fire Detection & Management System
+# Proactive Forest Fire Detection and Management System
 
-### End-to-End IoT, Machine Learning, and Web Monitoring Solution
+[![CI](https://github.com/KunakaDK/Proactive-Forest-Fire-Detection-Management-System/actions/workflows/ci.yml/badge.svg)](https://github.com/KunakaDK/Proactive-Forest-Fire-Detection-Management-System/actions/workflows/ci.yml)
 
-An advanced full-stack IoT solution designed for early fire detection in forest or building environments. This system integrates Edge Computing for data acquisition, a Machine Learning Gateway for accurate risk prediction, and a secure **Backend-for-Frontend (BFF)** Web Application for real-time visualization and administration.
+End-to-end IoT fire detection: ESP32 sensor nodes (temperature/humidity, flame, gas), a Random Forest classifier that separates real fires from false alarms such as hot days, and a Flask web dashboard with a map of the nodes, live charts and an admin panel.
 
------
+![Web dashboard](docs/images/web_dashboard.jpeg)
 
-## 🚀 Key Features
+## Architecture
 
-### 🔥 IoT & Machine Learning (Edge & Middleware)
+```
+ESP32-S3 / NodeMCU-32S nodes ──HTTP POST /api/mesures (X-API-Key)──►  Remote REST API + MySQL
+  DHT11, KY-026 flame, MQ gas                                               ▲
+                                                                            │ JWT
+                     Browser ──► Flask backend-for-frontend (web_app/) ─────┘
 
-  * **Multi-Sensor Data Acquisition:** Real-time monitoring of Temperature, Humidity, and Smoke/Gas levels using ESP32.
-  * **Intelligent Processing:** Utilizes a **Random Forest Classifier** to distinguish between actual fires and false alarms (e.g., hot days vs. combustion).
-  * **Auto-Calibration:** Software-based calibration mapping raw sensor values (ADC) to standardized datasets.
-  * **Robust Communication:** MQTT protocol (Mosquitto) for reliable low-latency data transmission.
-  * **Centralized Logging:** Logs raw data, risk probabilities, and alert statuses into a MySQL database.
-
-### 🌐 Web Dashboard (Frontend & BFF)
-
-  * **Secure Proxy Architecture:** Uses a Python/Flask **Backend-for-Frontend** pattern to handle JWT authentication and proxy requests to the backend API.
-  * **Interactive Mapping:** **LeafletJS** integration to visualize sensor nodes and their status (Normal vs. Alert) on a map.
-  * **Real-Time Analytics:** **Chart.js** visualization for historical temperature, humidity, and gas trends.
-  * **Role-Based Administration:** Dedicated Admin panel for managing users and configuring sensor nodes.
-
------
-
-## 🛠️ System Architecture
-
-The system operates on a modular Pub/Sub and Proxy architecture:
-
-1.  **Edge Layer:** **ESP32** reads raw analog/digital data.
-2.  **Transport Layer:** Data is serialized to JSON and sent via **MQTT**.
-3.  **Processing Layer:** A **Python Gateway** loads a pre-trained `.pkl` model, normalizes data, predicts fire risk, and writes to **MySQL**.
-4.  **API Layer:** A remote REST API exposes the data (running on a VM/Server).
-5.  **Application Layer:** The **Flask BFF** connects the user's browser to the API securely.
-
------
-
-## 📦 Requirements
-
-### Hardware
-
-  * **Microcontroller:** ESP32 Dev Kit V1
-  * **Sensors:** MQ-2/MQ-135 (Gas), DHT11/DHT22 (Temp/Hum), IR Flame Sensor (Optional)
-  * **Connectivity:** Wi-Fi (2.4GHz)
-
-### Software & Stack
-
-  * **Embedded:** VS Code + PlatformIO (C++)
-  * **ML/Gateway:** Python 3.9+, Scikit-learn, Pandas, Paho-MQTT
-  * **Web App:** Python 3.11+ (Flask), HTML5, CSS3, JavaScript (Vanilla)
-  * **Infrastructure:** Mosquitto MQTT Broker, MySQL (XAMPP)
-
------
-
-## 📂 Project Structure
-
-```text
-IoT-Fire-Detection/
-├── 📂 ESP32_Firmware/          # Embedded C++ Code (PlatformIO)
-│   ├── platformio.ini          # Library dependencies
-│   └── src/main.cpp            # Sensor logic & MQTT publishing
-│
-├── 📂 Server_Side/             # ML Gateway & Processing
-│   ├── fire_data.csv           # Training dataset
-│   ├── train_model.py          # Script to generate .pkl model
-│   ├── fire_model.pkl          # Compiled Random Forest Model
-│   └── gateway.py              # Orchestrator (MQTT -> ML -> DB)
-│
-└── 📂 fire_monitor_app/        # Web Application (Flask BFF)
-    ├── app.py                  # Server (Proxy, Auth, Routes)
-    ├── static/                 # CSS & JS (Leaflet, Charts)
-    └── templates/              # HTML Templates (Login, Dashboard, Admin)
+MQTT telemetry ──► ML gateway (ml/gateway.py): gas calibration → Random Forest → MySQL log
 ```
 
------
+- **Nodes** post measurements to the REST API with a per-node API key.
+- **ML gateway** subscribes to MQTT telemetry, maps the raw ADC gas reading (0–4095) to the dataset's scale, predicts fire probability, labels the reading SAFE / WARNING / CRITICAL and logs it to MySQL.
+- **Web app** is a backend-for-frontend: the browser never sees the JWT; Flask keeps it in the server-side session, injects it into proxied API calls, and logs the user out on a 401.
 
-## ⚙️ Installation & Setup
+The REST API itself ran on a separate VM and is not in this repository; its endpoints are documented (in French) in [`API.md`](API.md).
 
-### Phase 1: Database & Infrastructure
+## Model
 
-1.  Ensure **Mosquitto MQTT** is running.
-2.  Start **MySQL** (via XAMPP or service).
-3.  Create the database schema:
-    ```sql
-    CREATE DATABASE iot_project;
-    USE iot_project;
-    CREATE TABLE sensor_logs (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        node_id VARCHAR(50),
-        temp_val FLOAT,
-        humidity_val FLOAT,
-        smoke_level FLOAT,
-        fire_risk FLOAT,
-        alert_status VARCHAR(20),
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-    ```
+Random Forest (100 trees) on three features the nodes can measure: temperature, humidity and a hydrogen/gas reading. Dataset: `ml/fire_data.csv`, 6,121 labelled readings (2,858 fire, 3,263 no fire).
 
-### Phase 2: The Gateway (ML Brain)
+| | Value |
+|---|---|
+| Held-out accuracy (stratified 80/20 split, seed 42) | 98.2% (1,225 test rows) |
+| Confusion matrix [[TN, FP], [FN, TP]] | [[639, 14], [8, 564]] |
 
-1.  Navigate to `Server_Side` and install dependencies:
-    ```bash
-    pip install pandas scikit-learn joblib paho-mqtt mysql-connector-python
-    ```
-2.  Train the AI model:
-    ```bash
-    python train_model.py
-    # Output: fire_model.pkl created.
-    ```
-3.  Start the Gateway:
-    ```bash
-    python gateway.py
-    # Output: 📡 Listening...
-    ```
+**Caveat:** the readings come from time series and the split is random, so neighbouring samples can fall on both sides of it. This makes the figure optimistic; a time-based split would be the stricter test. The dataset was not collected with this project's sensors, which is why the gateway rescales the gas reading.
 
-### Phase 3: The Edge (ESP32)
+## Repository layout
 
-1.  Open `ESP32_Firmware` in PlatformIO.
-2.  Edit `src/main.cpp`: Update `ssid`, `password`, and `mqtt_server`.
-3.  Upload firmware to the ESP32.
-      * *Verification:* The Python Gateway terminal should show incoming data and fire predictions.
+```
+firmware/esp32_s3_node/     ESP32-S3-N16R8 node   (copy config.example.h → config.h)
+firmware/nodemcu32s_node/   NodeMCU-32S node      (copy config.example.h → config.h)
+ml/train_model.py           trains the classifier, writes fire_model.pkl and metrics.json
+ml/gateway.py               MQTT → model → MySQL
+ml/fire_data.csv            training data
+web_app/                    Flask backend-for-frontend, templates, Leaflet and Chart.js frontend
+tests/                      web app tests (remote API mocked) and a model accuracy check
+docs/                       architecture and result figures, project presentation
+```
 
-### Phase 4: The Web Application
+## Running
 
-1.  Navigate to `fire_monitor_app`:
-    ```bash
-    cd fire_monitor_app
-    pip install -r requirements.txt
-    ```
-    *(Requires Flask, requests)*
-2.  Start the Web Server:
-    ```bash
-    python app.py
-    ```
-3.  Access the dashboard at **`http://127.0.0.1:5001`**.
+**Firmware:** in each sketch folder copy `config.example.h` to `config.h` and set Wi-Fi credentials, the API URL and the node's API key. Libraries: ArduinoJson, DHT sensor library.
 
------
+**Model and gateway**
 
-## 🏃‍♂️ Usage & Testing
+```bash
+pip install -r ml/requirements.txt
+python ml/train_model.py
+MQTT_BROKER=localhost DB_HOST=localhost DB_USER=root DB_PASSWORD=... python ml/gateway.py
+```
 
-### 1\. Monitoring
+The gateway expects a MySQL table `sensor_logs(id, node_id, temp_val, humidity_val, smoke_level, fire_risk, alert_status, created_at)`.
 
-Once logged in, the **Dashboard** will display:
+**Web app**
 
-  * **Map:** Markers indicating sensor locations.
-  * **Status:** Green (Normal) or Red (Fire Detected).
-  * **Live Graphs:** Click on a node to see historical data for Gas, Temp, and Humidity.
+```bash
+pip install -r web_app/requirements.txt
+export API_BASE_URL=http://<api-host>:5000/api FLASK_SECRET_KEY=<random-string>
+python web_app/app.py       # http://127.0.0.1:5001 (set FLASK_DEBUG=1 for debug mode)
+```
 
-### 2\. Default Credentials
+## Development
 
-To access the Admin panel or Login:
+```bash
+pip install -r requirements-dev.txt
+pytest                      # 9 tests
+ruff check . && ruff format --check .
+```
 
-| Role | Username | Password |
-| :--- | :--- | :--- |
-| **Admin** | `admin` | `admin` |
-
-### 3\. API Configuration
-
-The Web App acts as a proxy. Ensure the remote API is reachable at the address defined in `app.py`:
-
-> **Default Remote API:** `http://192.168.1.100:5000/api`
-
-
-## 🛡️ Security Note
-
-The Web App utilizes a **JWT Proxy** pattern.
-
-  * The frontend **never** stores the JWT in LocalStorage.
-  * The Flask server manages the session and injects the `Authorization: Bearer <token>` header into every request sent to the Remote API.
-  * If the API returns `401 Unauthorized`, the user is automatically logged out.
+The same checks run on every push via GitHub Actions.

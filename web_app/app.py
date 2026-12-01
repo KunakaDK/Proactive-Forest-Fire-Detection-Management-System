@@ -1,20 +1,22 @@
 import os
+from urllib.parse import urlparse
+
 import requests
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify, abort
+from flask import Flask, abort, jsonify, redirect, render_template, request, session, url_for
 
 # --- Configuration ---
 # L'URL de base de l'API distante fournie dans la documentation
-API_BASE_URL = "http://10.55.112.100:5000/api"
-#API_BASE_URL = "http://192.168.1.100:5000/api"
+API_BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:5000/api")
 
 app = Flask(__name__)
 # Clé secrète pour la gestion des sessions Flask (doit être changée en production)
-app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'super_secret_key_pour_dev')
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(32)
 # Le token JWT sera stocké dans la session Flask
-TOKEN_SESSION_KEY = 'jwt_token'
-USER_SESSION_KEY = 'user_info'
+TOKEN_SESSION_KEY = "jwt_token"
+USER_SESSION_KEY = "user_info"
 
 # --- Fonctions Utilitaires ---
+
 
 def get_auth_headers():
     """Retourne les headers d'autorisation avec le token JWT de la session."""
@@ -23,134 +25,158 @@ def get_auth_headers():
         return {"Authorization": f"Bearer {token}"}
     return {}
 
+
+REQUEST_TIMEOUT_S = 10
+
+
 def proxy_request(method, path, data=None, params=None):
+    """Forward a request to the remote API with the session's JWT.
+
+    Always returns ``(json_body, status_code)``. A 401 from the API clears the
+    session so the frontend can redirect to the login page.
     """
-    Fonction générique pour agir comme proxy entre le frontend et l'API distante.
-    Gère l'ajout du token JWT et la gestion des erreurs 401.
-    """
+    if method not in {"GET", "POST", "PUT", "DELETE"}:
+        return {"error": "Method not allowed"}, 405
+
     url = f"{API_BASE_URL}{path}"
-    headers = get_auth_headers()
-    
     try:
-        if method == 'GET':
-            response = requests.get(url, headers=headers, params=params)
-        elif method == 'POST':
-            response = requests.post(url, headers=headers, json=data, params=params)
-        elif method == 'PUT':
-            response = requests.put(url, headers=headers, json=data, params=params)
-        elif method == 'DELETE':
-            response = requests.delete(url, headers=headers, params=params)
-        else:
-            # Méthode non supportée par le proxy
-            return jsonify({"error": "Method not allowed"}), 405
+        response = requests.request(
+            method,
+            url,
+            headers=get_auth_headers(),
+            json=data if method != "GET" else None,
+            params=params,
+            timeout=REQUEST_TIMEOUT_S,
+        )
+    except requests.exceptions.RequestException as exc:
+        # Remote API unreachable (VM stopped, network down, ...)
+        app.logger.warning("Remote API unreachable: %s", exc)
+        return {"error": "Impossible de se connecter à l'API distante."}, 503
 
-        # Gestion de l'expiration du token (401 Unauthorized)
-        if response.status_code == 401:
-            # Déconnexion de l'utilisateur si le token est invalide ou expiré
-            if path != '/auth/login': # Ne pas déconnecter si c'est la tentative de login elle-même
-                session.pop(TOKEN_SESSION_KEY, None)
-                session.pop(USER_SESSION_KEY, None)
-                # Pour les requêtes AJAX, renvoyer un statut 401 pour que le JS redirige
-                if request.is_json or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-                    return jsonify({"error": "Session expired or unauthorized"}), 401
-                # Pour les requêtes de page, rediriger vers le login
-                return redirect(url_for('login'))
+    if response.status_code == 401:
+        session.pop(TOKEN_SESSION_KEY, None)
+        session.pop(USER_SESSION_KEY, None)
+        return {"error": "Session expired or unauthorized"}, 401
 
-        # Renvoyer la réponse de l'API telle quelle au frontend
-        return response.json(), response.status_code
+    try:
+        body = response.json()
+    except ValueError:
+        body = {"error": "Invalid response from remote API"}
+    return body, response.status_code
 
-    except requests.exceptions.RequestException as e:
-        # Gérer les erreurs de connexion (VM éteinte, réseau, etc.)
-        print(f"Erreur de connexion à l'API distante: {e}")
-        return jsonify({"error": "Impossible de se connecter à l'API distante."}), 503
+
+def is_safe_next_url(target):
+    """Allow only same-site relative redirects after login (no open redirect)."""
+    if not target:
+        return False
+    parts = urlparse(target)
+    return not parts.scheme and not parts.netloc and target.startswith("/")
+
 
 # --- Middlewares et Décorateurs ---
 
+
 def login_required(f):
     """Décorateur pour s'assurer que l'utilisateur est connecté."""
+
     def decorated_function(*args, **kwargs):
         if TOKEN_SESSION_KEY not in session:
-            return redirect(url_for('login', next=request.url))
+            return redirect(url_for("login", next=request.full_path))
         return f(*args, **kwargs)
-    decorated_function.__name__ = f.__name__ # Nécessaire pour Flask
+
+    decorated_function.__name__ = f.__name__  # Nécessaire pour Flask
     return decorated_function
+
 
 def role_required(role):
     """Décorateur pour s'assurer que l'utilisateur a le rôle requis."""
+
     def decorator(f):
         @login_required
         def decorated_function(*args, **kwargs):
             user_info = session.get(USER_SESSION_KEY, {})
-            user_role = user_info.get('role')
-            
+            user_role = user_info.get("role")
+
             # Simple vérification de rôle (peut être améliorée pour gérer la hiérarchie)
             if user_role != role:
                 # Si l'utilisateur n'a pas le rôle, on lui interdit l'accès
-                return render_template('403.html'), 403 # Créer un template 403 plus tard
+                abort(403)
             return f(*args, **kwargs)
-        decorated_function.__name__ = f.__name__ # Nécessaire pour Flask
+
+        decorated_function.__name__ = f.__name__  # Nécessaire pour Flask
         return decorated_function
+
     return decorator
+
 
 # --- Routes d'Authentification ---
 
-@app.route('/login', methods=['GET', 'POST'])
+
+@app.route("/login", methods=["GET", "POST"])
 def login():
     """Gère la page de connexion et l'appel à /api/auth/login."""
-    if request.method == 'POST':
-        username = request.form.get('username')
-        password = request.form.get('password')
-        
+    if request.method == "POST":
+        username = request.form.get("username")
+        password = request.form.get("password")
+
         login_data = {"username": username, "password": password}
-        
+
         # Appel direct à l'API pour le login (pas de proxy pour cette route)
         try:
-            response = requests.post(f"{API_BASE_URL}/auth/login", json=login_data)
-            
+            response = requests.post(
+                f"{API_BASE_URL}/auth/login", json=login_data, timeout=REQUEST_TIMEOUT_S
+            )
+
             if response.status_code == 200:
                 data = response.json()
                 # Stocker le token et les infos utilisateur dans la session
-                session[TOKEN_SESSION_KEY] = data.get('token')
-                session[USER_SESSION_KEY] = data.get('user')
-                
+                session[TOKEN_SESSION_KEY] = data.get("token")
+                session[USER_SESSION_KEY] = data.get("user")
+
                 # Redirection vers la page d'accueil
-                next_url = request.args.get('next') or url_for('index')
-                return redirect(next_url)
+                next_url = request.args.get("next")
+                return redirect(next_url if is_safe_next_url(next_url) else url_for("index"))
             else:
                 # Gérer les erreurs de l'API (401, 400, etc.)
-                error_message = response.json().get('message', 'Erreur de connexion inconnue.')
-                return render_template('login.html', error=error_message), 401
-                
+                error_message = response.json().get("message", "Erreur de connexion inconnue.")
+                return render_template("login.html", error=error_message), 401
+
         except requests.exceptions.RequestException:
-            return render_template('login.html', error="Erreur de connexion au serveur API."), 503
+            return render_template("login.html", error="Erreur de connexion au serveur API."), 503
 
-    return render_template('login.html')
+    return render_template("login.html")
 
-@app.route('/logout')
+
+@app.route("/logout")
 def logout():
     """Déconnecte l'utilisateur en effaçant la session."""
     session.pop(TOKEN_SESSION_KEY, None)
     session.pop(USER_SESSION_KEY, None)
-    return redirect(url_for('login'))
+    return redirect(url_for("login"))
+
 
 # --- Routes de l'Application ---
 
-@app.route('/')
+
+@app.route("/")
 @login_required
 def index():
     """Route pour le tableau de bord (Dashboard)."""
-    user_role = session.get(USER_SESSION_KEY, {}).get('role', 'readonly')
-    return render_template('index.html', user_role=user_role)
+    user_role = session.get(USER_SESSION_KEY, {}).get("role", "readonly")
+    return render_template("index.html", user_role=user_role)
 
-@app.route('/admin')
-@role_required('admin')
+
+@app.route("/admin")
+@role_required("admin")
 def admin():
     """Route pour la page d'administration (réservée aux admins)."""
-    return render_template('admin.html')
+    return render_template("admin.html")
+
 
 # --- Routes Proxy API (Pour les appels AJAX du Frontend) ---
 
-@app.route('/api/proxy/<path:api_path>', methods=['GET', 'POST', 'PUT', 'DELETE'])
+
+@app.route("/api/proxy/<path:api_path>", methods=["GET", "POST", "PUT", "DELETE"])
 @login_required
 def api_proxy(api_path):
     """
@@ -159,23 +185,26 @@ def api_proxy(api_path):
     """
     # Le chemin complet de l'API est reconstruit
     full_path = f"/{api_path}"
-    
+
     # Récupérer les données (JSON pour POST/PUT, params pour GET)
     # Récupérer les données (JSON pour POST/PUT). Éviter request.get_json() pour GET
     data = None
-    if request.method in ['POST', 'PUT', 'DELETE'] and request.is_json:
+    if request.method in ["POST", "PUT", "DELETE"] and request.is_json:
         # Utiliser silent=True pour éviter l'erreur 400 si le corps est vide ou invalide
         data = request.get_json(silent=True)
-    params = request.args.to_dict() if request.method == 'GET' else None
-    
+    params = request.args.to_dict() if request.method == "GET" else None
+
     # Exécuter la requête via la fonction proxy
     response_data, status_code = proxy_request(request.method, full_path, data=data, params=params)
-    
+
     # Renvoyer la réponse au frontend
     return jsonify(response_data), status_code
 
+
 # --- Démarrage de l'Application ---
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     # Pour le développement, on peut utiliser un port différent si besoin
-    app.run(host="0.0.0.0", debug=True, port=5001) # Utilisation du port 5001 pour éviter un conflit avec l'API distante sur 5000
+    app.run(
+        host="127.0.0.1", debug=os.environ.get("FLASK_DEBUG") == "1", port=5001
+    )  # Utilisation du port 5001 pour éviter un conflit avec l'API distante sur 5000

@@ -3,13 +3,9 @@
 #include <ArduinoJson.h>
 #include <DHT.h>
 
-// ==================== CONFIGURATION WiFi ====================
-const char* ssid = "Redmi Note 11 Pro";
-const char* password = "1234567890";
-
-// ==================== CONFIGURATION API ====================
-const char* serverUrl = "http://10.55.112.100:5000/api/mesures";
-const char* apiKey = "noeud_api_key_eNQCYSNNSyamxxfmiOTOA9ZtBJZHC-7FqTis9epLr48";
+// Wi-Fi credentials, API URL and node API key live in config.h
+// (copy config.example.h; config.h is git-ignored).
+#include "config.h"
 
 // ==================== CONFIGURATION CAPTEURS ====================
 // DHT11
